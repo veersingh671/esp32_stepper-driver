@@ -17,17 +17,21 @@
 // MAX7219 8-digit 7-segment display pins (SPI)
 constexpr uint8_t DIN_PIN = 23;
 constexpr uint8_t CLK_PIN = 18;
-constexpr uint8_t CS_PIN  = 21;
+constexpr uint8_t CS_PIN  = 21; // Single 8-digit display: digits 5..8 = RPM, digits 1..4 = Timer (MM.SS)
 
 // Stepper & control settings
-constexpr uint16_t STEPS_PER_REV         = 200;  // Full step (M0/M1/M2 unconnected)
-constexpr uint16_t STEP_HIGH_US          = 5;    // DRV8825 minimum HIGH pulse is 1.9 us
+constexpr uint16_t STEPS_PER_REV         = 200;    // Full step (M0/M1/M2 unconnected)
+constexpr uint16_t STEP_HIGH_US          = 5;      // DRV8825 minimum HIGH pulse is 1.9 us
 constexpr uint16_t MIN_RPM               = 5;
-constexpr uint16_t MAX_RPM               = 300;
-constexpr uint16_t RPM_STEP              = 5;    // RPM change per encoder click
-constexpr uint16_t TIMER_STEP_SEC        = 10;   // Timer change per encoder click (seconds)
-constexpr uint16_t MAX_TIMER_SEC         = 5990; // 99:50 max
-constexpr int      ENC_COUNTS_PER_DETENT = 4;    // Set to 2 if your encoder needs 2 clicks per step
+constexpr uint16_t MAX_RPM               = 1500;
+constexpr uint16_t RPM_STEP              = 5;      // RPM change per encoder click
+constexpr float    RAMP_START_RPM        = 60.0f;  // Instant pull-in speed to start/stop from
+constexpr float    ACCEL_RPM_PER_S       = 600.0f; // Acceleration slope (RPM/s)
+constexpr float    DECEL_RPM_PER_S       = 1000.0f;// Deceleration slope (RPM/s)
+constexpr uint32_t RAMP_UPDATE_US        = 2000;   // 500 Hz ramp update rate
+constexpr uint16_t TIMER_STEP_SEC        = 10;     // Timer change per encoder click (seconds)
+constexpr uint16_t MAX_TIMER_SEC         = 5990;   // 99:50 max
+constexpr int      ENC_COUNTS_PER_DETENT = 4;      // Set to 2 if your encoder needs 2 clicks per step
 
 // Button debounce & long-press settings
 constexpr unsigned long DEBOUNCE_MS    = 50;
@@ -46,52 +50,68 @@ struct ButtonState {
 ButtonState btn32 = { BTN_32_PIN, HIGH, HIGH, HIGH, 0, 0, false };
 ButtonState btn35 = { BTN_35_PIN, HIGH, HIGH, HIGH, 0, 0, false };
 
-// Quadrature rotary encoder state
+// Quadrature rotary encoder state (2 ms per-pin debounce for Bourns PEC11)
 const int8_t ENC_TABLE[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
-volatile uint8_t prevEncAB = 0;
-volatile int32_t encoderRaw = 0;
+constexpr uint32_t ENC_DEBOUNCE_US = 2000;
+
+struct EncPinState {
+  uint8_t pin;
+  uint8_t stableState;
+  uint8_t lastReading;
+  unsigned long lastBounceUs;
+};
+
+EncPinState encA = { ENC_A_PIN, HIGH, HIGH, 0 };
+EncPinState encB = { ENC_B_PIN, HIGH, HIGH, 0 };
+uint8_t prevEncAB      = 0;
+int32_t encoderRaw     = 0;
 int32_t lastHandledEnc = 0;
 
 // Application state
 enum EditMode { EDIT_RPM, EDIT_TIMER };
 EditMode editMode = EDIT_RPM;
 
+enum MotorState { MOTOR_IDLE, MOTOR_RUNNING, MOTOR_STOPPING };
+MotorState motorState = MOTOR_IDLE;
+
 uint16_t targetRpm         = 60;  // Default 60 RPM
+float    currentRpm        = 0.0f;
 uint16_t configuredSeconds = 60;  // Default 01:00
 uint16_t remainingSeconds  = 60;
-bool     isRunning         = false;
-bool     displayDirty      = true;
+
+// MAX7219 shadow buffer (0xFF sentinel forces initial full write)
+uint8_t displayDigits[8] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+bool    displayDirty     = true;
 
 // Timing trackers
 uint32_t      stepIntervalUs   = 5000;
 unsigned long lastStepUs       = 0;
+unsigned long lastRampUs       = 0;
 unsigned long lastTimerTickMs  = 0;
 unsigned long lastBlinkMs      = 0;
 bool          timerDotBlinkOn  = true;
 
 // Function prototypes
-uint32_t calcStepIntervalUs(uint16_t rpm);
+uint32_t calcStepIntervalUs(float rpm);
 void writeRegister(uint8_t address, uint8_t value);
 void updateDisplay();
 void initDisplay();
-void setMotorRunning(bool run);
+void startMotor();
+void stopMotor(bool immediate = false);
+void updateRamp(unsigned long nowUs);
 uint8_t pollButton(ButtonState &btn);
-void handleEncoder();
+bool pollEncPin(EncPinState &p, unsigned long nowUs);
+void handleEncoder(unsigned long nowUs);
 
-void IRAM_ATTR encoderISR() {
-  uint8_t currAB = (digitalRead(ENC_A_PIN) << 1) | digitalRead(ENC_B_PIN);
-  uint8_t index = (prevEncAB << 2) | currAB;
-  encoderRaw += ENC_TABLE[index];
-  prevEncAB = currAB;
-}
-
-uint32_t calcStepIntervalUs(uint16_t rpm) {
-  if (rpm == 0) return 0;
-  return 60000000UL / ((uint32_t)rpm * STEPS_PER_REV);
+uint32_t calcStepIntervalUs(float rpm) {
+  if (rpm <= 0.0f) return 0;
+  float interval = 60000000.0f / (rpm * (float)STEPS_PER_REV);
+  if (interval < 1.0f) interval = 1.0f;
+  return (uint32_t)interval;
 }
 
 void writeRegister(uint8_t address, uint8_t value) {
-  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
+  SPI.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE0));
   digitalWrite(CS_PIN, LOW);
   SPI.transfer(address);
   SPI.transfer(value);
@@ -100,33 +120,43 @@ void writeRegister(uint8_t address, uint8_t value) {
 }
 
 void updateDisplay() {
-  // Left 4 digits (5..8): RPM; decimal point on digit 5 indicates RPM edit mode
+  uint8_t newDigits[8];
+
+  // Left 4 digits (5..8 -> indices 4..7): RPM; decimal point on digit 5 indicates EDIT_RPM mode
   uint16_t rpm = targetRpm;
   for (uint8_t i = 0; i < 4; i++) {
-    uint8_t digit = 5 + i;
     uint8_t val = (rpm == 0 && i > 0) ? 0x0F : (rpm % 10);
     rpm /= 10;
     if (i == 0 && editMode == EDIT_RPM) {
-      val |= 0x80; // Light DP on rightmost RPM digit while editing RPM
+      val |= 0x80;
     }
-    writeRegister(digit, val);
+    newDigits[4 + i] = val;
   }
 
-  // Right 4 digits (1..4): MM.SS countdown timer
+  // Right 4 digits (1..4 -> indices 0..3): MM.SS countdown timer
   uint16_t mins = remainingSeconds / 60;
   uint16_t secs = remainingSeconds % 60;
   bool showTimerDot = (editMode == EDIT_TIMER) ? timerDotBlinkOn : true;
 
-  writeRegister(4, mins / 10);
-  writeRegister(3, (mins % 10) | (showTimerDot ? 0x80 : 0x00));
-  writeRegister(2, secs / 10);
-  writeRegister(1, secs % 10);
+  newDigits[3] = mins / 10;
+  newDigits[2] = (mins % 10) | (showTimerDot ? 0x80 : 0x00);
+  newDigits[1] = secs / 10;
+  newDigits[0] = secs % 10;
+
+  // Only push changed digits over SPI to minimize pulse jitter at 1500 RPM
+  for (uint8_t i = 0; i < 8; i++) {
+    if (newDigits[i] != displayDigits[i]) {
+      displayDigits[i] = newDigits[i];
+      writeRegister(i + 1, newDigits[i]);
+    }
+  }
+  displayDirty = false;
 }
 
 void initDisplay() {
   pinMode(CS_PIN, OUTPUT);
   digitalWrite(CS_PIN, HIGH);
-  SPI.begin(CLK_PIN, -1, DIN_PIN, CS_PIN);
+  SPI.begin(CLK_PIN, -1, DIN_PIN, -1);
 
   writeRegister(0x0F, 0x00); // Display test off
   writeRegister(0x0C, 0x00); // Shutdown while configuring
@@ -141,18 +171,69 @@ void initDisplay() {
   writeRegister(0x0C, 0x01); // Normal operation (wake display up)
 }
 
-void setMotorRunning(bool run) {
-  if (run && remainingSeconds > 0 && targetRpm > 0) {
-    isRunning = true;
-    stepIntervalUs = calcStepIntervalUs(targetRpm);
-    lastStepUs = micros();
-    lastTimerTickMs = millis();
+void startMotor() {
+  if (remainingSeconds == 0 || targetRpm == 0) {
+    stopMotor(true);
+    return;
+  }
+
+  unsigned long nowUs = micros();
+  if (motorState == MOTOR_IDLE) {
+    currentRpm = min((float)targetRpm, RAMP_START_RPM);
+    lastStepUs = nowUs;
     digitalWrite(EN_PIN, LOW); // Enable DRV8825
-    Serial.println("Motor STARTED");
-  } else {
-    isRunning = false;
+  }
+
+  motorState = MOTOR_RUNNING;
+  stepIntervalUs = calcStepIntervalUs(currentRpm);
+  lastRampUs = nowUs;
+  lastTimerTickMs = millis();
+  Serial.println("Motor STARTED");
+}
+
+void stopMotor(bool immediate) {
+  if (motorState == MOTOR_IDLE || (motorState == MOTOR_STOPPING && !immediate)) {
+    return;
+  }
+
+  if (immediate || currentRpm <= RAMP_START_RPM) {
+    motorState = MOTOR_IDLE;
+    currentRpm = 0.0f;
     digitalWrite(EN_PIN, HIGH); // Disable DRV8825 when stopped
     Serial.println("Motor STOPPED");
+  } else {
+    motorState = MOTOR_STOPPING;
+    lastRampUs = micros();
+    Serial.println("Motor STOPPING");
+  }
+}
+
+void updateRamp(unsigned long nowUs) {
+  if (motorState == MOTOR_IDLE || (nowUs - lastRampUs) < RAMP_UPDATE_US) {
+    return;
+  }
+
+  float dt = (float)(nowUs - lastRampUs) * 1e-6f;
+  lastRampUs = nowUs;
+
+  if (motorState == MOTOR_RUNNING) {
+    float desired = (float)targetRpm;
+    if (currentRpm < desired) {
+      currentRpm = min(desired, currentRpm + (ACCEL_RPM_PER_S * dt));
+    } else if (currentRpm > desired) {
+      currentRpm = max(desired, currentRpm - (DECEL_RPM_PER_S * dt));
+    }
+    stepIntervalUs = calcStepIntervalUs(currentRpm);
+  } else {
+    currentRpm -= DECEL_RPM_PER_S * dt;
+    if (currentRpm <= RAMP_START_RPM) {
+      motorState = MOTOR_IDLE;
+      currentRpm = 0.0f;
+      digitalWrite(EN_PIN, HIGH); // Disable DRV8825 once decelerated
+      Serial.println("Motor STOPPED");
+    } else {
+      stepIntervalUs = calcStepIntervalUs(currentRpm);
+    }
   }
 }
 
@@ -185,12 +266,41 @@ uint8_t pollButton(ButtonState &btn) {
   return 0;
 }
 
-void handleEncoder() {
-  noInterrupts();
-  int32_t raw = encoderRaw;
-  interrupts();
+bool pollEncPin(EncPinState &p, unsigned long nowUs) {
+  uint8_t reading = (uint8_t)digitalRead(p.pin);
+  if (reading != p.lastReading) {
+    p.lastBounceUs = nowUs;
+    p.lastReading = reading;
+  }
+  if ((nowUs - p.lastBounceUs) >= ENC_DEBOUNCE_US && reading != p.stableState) {
+    p.stableState = reading;
+    return true;
+  }
+  return false;
+}
 
-  int32_t diff = raw - lastHandledEnc;
+void handleEncoder(unsigned long nowUs) {
+  bool aChanged = pollEncPin(encA, nowUs);
+  bool bChanged = pollEncPin(encB, nowUs);
+  if (!aChanged && !bChanged) {
+    return;
+  }
+
+  // Apply A then B sequentially so simultaneous debounce expiry never skips a state
+  if (aChanged) {
+    uint8_t currAB = (encA.stableState << 1) | ((prevEncAB) & 0x01);
+    encoderRaw += ENC_TABLE[(prevEncAB << 2) | currAB];
+    prevEncAB = currAB;
+  }
+  if (bChanged) {
+    uint8_t currAB = (prevEncAB & 0x02) | encB.stableState;
+    encoderRaw += ENC_TABLE[(prevEncAB << 2) | currAB];
+    prevEncAB = currAB;
+  }
+
+  Serial.printf("ENC A:%u B:%u raw:%ld\n", encA.stableState, encB.stableState, (long)encoderRaw);
+
+  int32_t diff = encoderRaw - lastHandledEnc;
   int32_t steps = diff / ENC_COUNTS_PER_DETENT;
   if (steps == 0) return;
 
@@ -203,7 +313,6 @@ void handleEncoder() {
 
     if ((uint16_t)nextRpm != targetRpm) {
       targetRpm = (uint16_t)nextRpm;
-      stepIntervalUs = calcStepIntervalUs(targetRpm);
       displayDirty = true;
       Serial.print("RPM: ");
       Serial.println(targetRpm);
@@ -215,7 +324,7 @@ void handleEncoder() {
 
     if ((uint16_t)nextSec != remainingSeconds) {
       remainingSeconds = (uint16_t)nextSec;
-      if (!isRunning) {
+      if (motorState == MOTOR_IDLE) {
         configuredSeconds = remainingSeconds;
       }
       displayDirty = true;
@@ -251,29 +360,44 @@ void setup() {
   btn35.lastStableState = btn35.idleState;
   btn35.lastReading = btn35.idleState;
 
-  prevEncAB = (digitalRead(ENC_A_PIN) << 1) | digitalRead(ENC_B_PIN);
-  attachInterrupt(digitalPinToInterrupt(ENC_A_PIN), encoderISR, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(ENC_B_PIN), encoderISR, CHANGE);
+  unsigned long nowUs = micros();
+  encA.stableState = (uint8_t)digitalRead(ENC_A_PIN);
+  encA.lastReading = encA.stableState;
+  encA.lastBounceUs = nowUs;
 
-  stepIntervalUs = calcStepIntervalUs(targetRpm);
+  encB.stableState = (uint8_t)digitalRead(ENC_B_PIN);
+  encB.lastReading = encB.stableState;
+  encB.lastBounceUs = nowUs;
+
+  prevEncAB = (encA.stableState << 1) | encB.stableState;
+
+  stepIntervalUs = calcStepIntervalUs((float)targetRpm);
   initDisplay();
   updateDisplay();
 
   delay(200);
   Serial.println("Ready: D32=Start/Pause, D35=Mode(short)/Reset(long), Encoder=Adjust");
+  Serial.print("Inputs idle -> D32:");
+  Serial.print(btn32.idleState);
+  Serial.print(" D35:");
+  Serial.print(btn35.idleState);
+  Serial.print(" ENC_A:");
+  Serial.print(digitalRead(ENC_A_PIN));
+  Serial.print(" ENC_B:");
+  Serial.println(digitalRead(ENC_B_PIN));
 }
 
 void loop() {
-  // 1. Start / Pause button (D32)
-  if (pollButton(btn32) == 1) {
-    if (isRunning) {
-      setMotorRunning(false);
+  // 1. Start / Stop button (D32)
+  if (pollButton(btn32) != 0) {
+    if (motorState == MOTOR_RUNNING) {
+      stopMotor(false);
     } else {
       if (remainingSeconds == 0) {
         remainingSeconds = configuredSeconds;
         displayDirty = true;
       }
-      setMotorRunning(true);
+      startMotor();
     }
   }
 
@@ -286,14 +410,14 @@ void loop() {
     displayDirty = true;
     Serial.println(editMode == EDIT_RPM ? "Mode: EDIT RPM" : "Mode: EDIT TIMER");
   } else if (btn35Event == 2) {
-    setMotorRunning(false);
+    stopMotor(false);
     remainingSeconds = configuredSeconds;
     displayDirty = true;
     Serial.println("Timer RESET");
   }
 
   // 3. Rotary encoder adjustment (D33 / D36)
-  handleEncoder();
+  handleEncoder(micros());
 
   // 4. Blink timer separator dot when in EDIT_TIMER mode
   if (editMode == EDIT_TIMER && (millis() - lastBlinkMs) >= 400) {
@@ -302,8 +426,8 @@ void loop() {
     displayDirty = true;
   }
 
-  // 5. Countdown timer tick & stepper pulse generation
-  if (isRunning) {
+  // 5. Countdown timer tick, speed ramp, and stepper pulse generation
+  if (motorState == MOTOR_RUNNING) {
     unsigned long nowMs = millis();
     if ((nowMs - lastTimerTickMs) >= 1000) {
       lastTimerTickMs += 1000;
@@ -312,13 +436,16 @@ void loop() {
         displayDirty = true;
       }
       if (remainingSeconds == 0) {
-        setMotorRunning(false);
+        stopMotor(false);
         Serial.println("Timer finished!");
       }
     }
+  }
 
+  if (motorState != MOTOR_IDLE) {
     unsigned long nowUs = micros();
-    if ((nowUs - lastStepUs) >= stepIntervalUs) {
+    updateRamp(nowUs);
+    if (motorState != MOTOR_IDLE && (nowUs - lastStepUs) >= stepIntervalUs) {
       lastStepUs = ((nowUs - lastStepUs) > (stepIntervalUs * 2)) ? nowUs : (lastStepUs + stepIntervalUs);
       digitalWrite(STEP_PIN, HIGH);
       delayMicroseconds(STEP_HIGH_US);
@@ -326,9 +453,8 @@ void loop() {
     }
   }
 
-  // 6. Refresh MAX7219 only when needed
+  // 6. Refresh only the changed MAX7219 digits when needed
   if (displayDirty) {
     updateDisplay();
-    displayDirty = false;
   }
 }

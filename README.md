@@ -19,10 +19,10 @@ Non-blocking **PlatformIO** firmware for an **ESP32** stepper motor controller w
 
 ## Overview & Features
 
-- **Precision Step Timing**: Non-blocking `micros()` step pulse generator (`5 µs` `HIGH` pulse) supporting `5–300 RPM` in `5 RPM` increments (default `60 RPM`, `200` full steps/rev).
-- **Countdown Timer**: `00:00–99:50` (`5990 s` max) adjustable in `10 s` increments (default `01:00`), automatically disabling the DRV8825 when the timer expires.
-- **Direct MAX7219 SPI Driver**: Uses hardware VSPI (`1 MHz`, Code B decode) with dirty-flag updates—no external display library required.
-- **Interrupt-Driven Rotary Encoder**: Dual-edge (`CHANGE`) quadrature state-table decoding in IRAM (`IRAM_ATTR`).
+- **Precision Step Timing & Smooth Ramping**: Non-blocking `micros()` step pulse generator (`5 µs` `HIGH` pulse) supporting `5–1500 RPM` in `5 RPM` increments (default `60 RPM`, `200` full steps/rev) with smooth acceleration (`600 RPM/s`) and deceleration (`1000 RPM/s`) ramping from/to `60 RPM`.
+- **Countdown Timer**: `00:00–99:50` (`5990 s` max) adjustable in `10 s` increments (default `01:00`), automatically ramping the motor down and disabling the DRV8825 when the timer expires.
+- **Direct MAX7219 SPI Driver**: Uses hardware VSPI (`4 MHz`, Code B decode) on `GPIO 21` with per-digit dirty diffing to minimize SPI overhead at high RPM—no external display library required.
+- **Debounced Rotary Encoder**: `2 ms` per-pin debounced quadrature state-table decoding (tuned for Bourns PEC11 contact bounce) without blocking interrupts.
 - **Debounced Dual Buttons**: Software debounce (`50 ms`) and long-press detection (`800 ms`) with boot-time idle polarity detection on `GPIO 35`.
 - **Serial Diagnostics**: Prints mode changes, RPM/timer updates, motor state, and timer completion at `115200` baud.
 
@@ -51,7 +51,7 @@ Non-blocking **PlatformIO** firmware for an **ESP32** stepper motor controller w
 | **Rotary Encoder** | `ENC_B_PIN` (`DT`) | `36` (`VP`) | `INPUT` — **Input-only GPIO (no internal pull-up)**; needs pull-up on module or external `10 kΩ` to `3.3V` |
 | **MAX7219 (VSPI)** | `DIN` (`MOSI`) | `23` | Hardware SPI MOSI |
 | **MAX7219 (VSPI)** | `CLK` (`SCK`) | `18` | Hardware SPI SCK |
-| **MAX7219 (VSPI)** | `CS` (`LOAD`) | `21` | `OUTPUT` — Chip select (`1 MHz`, `MSBFIRST`, `SPI_MODE0`) |
+| **MAX7219 (VSPI)** | `CS` (`LOAD`) | `21` | `OUTPUT` — Chip select (`4 MHz`, `MSBFIRST`, `SPI_MODE0`) |
 
 > [!IMPORTANT]
 > `GPIO 35` and `GPIO 36` on ESP32 are **input-only** and lack internal pull-up/pull-down resistors. Never leave them floating: `GPIO 35` samples its idle level at boot (`btn35.idleState`), and `GPIO 36` requires a module or external `10 kΩ` pull-up for reliable quadrature edges.
@@ -63,17 +63,17 @@ Non-blocking **PlatformIO** firmware for an **ESP32** stepper motor controller w
 ### MAX7219 8-Digit Display Map
 
 ```text
-  Left 4 Digits (RPM)             Right 4 Digits (Countdown MM.SS)
-+-------+-------+-------+-------+ +-------+-------+-------+-------+
-| Dig 8 | Dig 7 | Dig 6 | Dig 5 | | Dig 4 | Dig 3 | Dig 2 | Dig 1 |
-|   _   |   _   |   6   |   0 . | |   0   |   1 . |   0   |   0   |
-+-------+-------+-------+-------+ +-------+-------+-------+-------+
-                              ^                   ^
-               Lit DP = EDIT_RPM mode     Solid DP in EDIT_RPM;
-                                          Blinks (400 ms) in EDIT_TIMER
++-------+-------+-------+-------+-------+-------+-------+-------+
+| Dig 8 | Dig 7 | Dig 6 | Dig 5 | Dig 4 | Dig 3 | Dig 2 | Dig 1 |
+|   1   |   5   |   0   |   0 . |   0   |   1 . |   0   |   0   |
++-------+-------+-------+-------+-------+-------+-------+-------+
+|<------------ RPM ------------>|<--------- Timer MM.SS ------->|
+                              ^               ^
+                Lit DP = EDIT_RPM mode        Solid DP in EDIT_RPM;
+                                              Blinks (400 ms) in EDIT_TIMER
 ```
 
-- Leading zeros on digits `6–8` (RPM) are blanked using MAX7219 Code B blank (`0x0F`).
+- Leading zeros on RPM digits `6–8` are blanked using MAX7219 Code B blank (`0x0F`).
 
 ### User Controls
 
@@ -81,8 +81,8 @@ Non-blocking **PlatformIO** firmware for an **ESP32** stepper motor controller w
 | --- | --- | --- |
 | **Start / Pause (`GPIO 32`)** | Short press | Starts or pauses motor. If timer is `00:00`, reloads `configuredSeconds` before starting. |
 | **Mode / Reset (`GPIO 35`)** | Short press | Switches edit target between `EDIT_RPM` and `EDIT_TIMER`. |
-| **Mode / Reset (`GPIO 35`)** | Long press (`≥ 800 ms`) | Stops motor and resets `remainingSeconds` to `configuredSeconds`. |
-| **Rotary Encoder (`GPIO 33/36`)** | Rotate CW / CCW | Adjusts `targetRpm` (`±5 RPM`, clamped `5–300`) or `remainingSeconds` (`±10 s`, clamped `0–5990 s`). |
+| **Mode / Reset (`GPIO 35`)** | Long press (`≥ 800 ms`) | Ramps motor down to stop and resets `remainingSeconds` to `configuredSeconds`. |
+| **Rotary Encoder (`GPIO 33/36`)** | Rotate CW / CCW | Adjusts `targetRpm` (`±5 RPM`, clamped `5–1500`) or `remainingSeconds` (`±10 s`, clamped `0–5990 s`). |
 
 ---
 
@@ -93,47 +93,47 @@ Non-blocking **PlatformIO** firmware for an **ESP32** stepper motor controller w
 1. Initializes `Serial` (`115200` baud) and configures `STEP_PIN`, `DIR_PIN`, `EN_PIN`, buttons, and encoder pins.
 2. Sets safe motor idle states: `EN_PIN = HIGH` (driver disabled), `DIR_PIN = HIGH`, `STEP_PIN = LOW`.
 3. Captures initial button idle states (`btn32` = `HIGH`; `btn35` = `digitalRead(BTN_35_PIN)` to support either pull-up or pull-down wiring).
-4. Reads initial encoder `(A, B)` state into `prevEncAB` and attaches `CHANGE` interrupts on both pins to `encoderISR()`.
-5. Computes `stepIntervalUs = 60,000,000 / (targetRpm * STEPS_PER_REV)`, configures the MAX7219 (`initDisplay()`), and renders the default `60 RPM` / `01.00` screen.
+4. Captures initial encoder `(A, B)` states (`encA`, `encB`, `prevEncAB`).
+5. Computes initial `stepIntervalUs`, configures the MAX7219 (`initDisplay()`), and renders the default `60` RPM / `01.00` screen.
 
-### 2. Quadrature Encoder ISR (`encoderISR()`)
+### 2. Debounced Quadrature Encoder (`handleEncoder()`)
 
-- Executes in IRAM (`IRAM_ATTR`) on every rising/falling edge of `ENC_A_PIN` or `ENC_B_PIN`.
-- Forms a 4-bit transition index `(prevEncAB << 2) | currAB` and adds `ENC_TABLE[index]` (`-1`, `0`, or `+1`) to `encoderRaw`.
+- Debounces `ENC_A_PIN` and `ENC_B_PIN` independently (`2 ms` settle window via `ENC_DEBOUNCE_US`) to filter out PEC11 mechanical contact bounce.
+- Applies `A` and `B` transitions sequentially through `ENC_TABLE` (`-1`, `0`, or `+1`) to `encoderRaw`.
 
 ### 3. Main Non-Blocking Loop (`loop()`)
 
 ```mermaid
 flowchart TD
-    A["loop() iteration"] --> B{"GPIO 32 short press?"}
-    B -- "Yes & running" --> B1["setMotorRunning(false): EN=HIGH"]
-    B -- "Yes & stopped" --> B2["Reload timer if 0; setMotorRunning(true): EN=LOW"]
+    A["loop() iteration"] --> B{"GPIO 32 press?"}
+    B -- "Yes & running" --> B1["stopMotor(): ramp down to IDLE"]
+    B -- "Yes & idle/stopping" --> B2["Reload timer if 0; startMotor(): EN=LOW"]
     B -- "No" --> C{"GPIO 35 event?"}
     B1 --> C
     B2 --> C
     C -- "Short press" --> C1["Toggle EDIT_RPM / EDIT_TIMER"]
-    C -- "Long press (800 ms)" --> C2["Stop motor & reset remainingSeconds"]
+    C -- "Long press (800 ms)" --> C2["stopMotor() & reset remainingSeconds"]
     C -- "None" --> D["handleEncoder(): convert detents to RPM or Timer"]
     C1 --> D
     C2 --> D
     D --> E["In EDIT_TIMER: toggle separator dot every 400 ms"]
-    E --> F{"isRunning?"}
-    F -- "Yes" --> G["Every 1000 ms: decrement remainingSeconds; stop at 0"]
-    G --> H["Every stepIntervalUs: 5 us HIGH pulse on STEP_PIN"]
-    F -- "No" --> I{"displayDirty?"}
-    H --> I
-    I -- "Yes" --> J["updateDisplay() over SPI & clear displayDirty"]
-    I -- "No" --> A
+    E --> F{"motorState == MOTOR_RUNNING?"}
+    F -- "Yes" --> G["Every 1000 ms: decrement remainingSeconds; stopMotor() at 0"]
+    F -- "No" --> H{"motorState != MOTOR_IDLE?"}
+    G --> H
+    H -- "Yes" --> I["updateRamp() every 2 ms & pulse STEP_PIN"]
+    H -- "No" --> J["updateDisplay(): write changed digits only"]
+    I --> J
     J --> A
 ```
 
-- **Step Pulse Timing**: `stepIntervalUs` ranges from `60,000 µs` (`5 RPM` ≈ `16.67 steps/s`) to `1,000 µs` (`300 RPM` = `1000 steps/s`). If a loop iteration lags by more than `2 × stepIntervalUs`, `lastStepUs` resyncs to `nowUs` to avoid burst catch-up pulses.
-- **Dirty-Flag Display Updates**: `updateDisplay()` only runs when `displayDirty` is set (input change, 1-second tick, or 400 ms edit blink), avoiding unnecessary SPI transfers during stepping.
+- **Step Pulse Timing & Ramping**: `stepIntervalUs` ranges from `60,000 µs` (`5 RPM` ≈ `16.67 steps/s`) down to `200 µs` (`1500 RPM` = `5000 steps/s`). `updateRamp()` adjusts `currentRpm` every `2 ms` (`600 RPM/s` accel, `1000 RPM/s` decel) between `RAMP_START_RPM` (`60 RPM`) and `targetRpm` to avoid high-speed stalling.
+- **Per-Digit Diffing**: `updateDisplay()` checks `displayDirty` and only sends SPI transactions for digits whose values actually changed, avoiding pulse jitter at `1500 RPM`.
 
 ### Serial Output Reference (`115200` baud)
 
 - Startup: `Ready: D32=Start/Pause, D35=Mode(short)/Reset(long), Encoder=Adjust`
-- Motor state: `Motor STARTED`, `Motor STOPPED`, `Timer finished!`
+- Motor state: `Motor STARTED`, `Motor STOPPING`, `Motor STOPPED`, `Timer finished!`
 - User actions: `Mode: EDIT RPM`, `Mode: EDIT TIMER`, `Timer RESET`, `RPM: <val>`, `Timer (s): <val>`
 
 ---
@@ -146,8 +146,12 @@ Edit these constants at the top of [src/main.cpp](src/main.cpp) to tune hardware
 | --- | --- | --- |
 | `STEPS_PER_REV` | `200` | Motor steps per revolution (`200` for `1.8°` full-step; multiply if using microstepping) |
 | `STEP_HIGH_US` | `5` | `STEP` pulse `HIGH` duration in microseconds |
-| `MIN_RPM` / `MAX_RPM` | `5` / `300` | Allowed speed bounds |
+| `MIN_RPM` / `MAX_RPM` | `5` / `1500` | Allowed speed bounds |
 | `RPM_STEP` | `5` | RPM delta per encoder detent |
+| `RAMP_START_RPM` | `60.0f` | Pull-in speed used when starting/stopping ramp |
+| `ACCEL_RPM_PER_S` | `600.0f` | Acceleration rate in RPM/s |
+| `DECEL_RPM_PER_S` | `1000.0f` | Deceleration rate in RPM/s |
+| `RAMP_UPDATE_US` | `2000` | Speed ramp update interval (`2 ms`) |
 | `TIMER_STEP_SEC` | `10` | Timer delta per encoder detent (seconds) |
 | `MAX_TIMER_SEC` | `5990` | Maximum timer (`99:50`) |
 | `ENC_COUNTS_PER_DETENT` | `4` | Quadrature transitions per physical click (set to `2` for half-step encoders) |
